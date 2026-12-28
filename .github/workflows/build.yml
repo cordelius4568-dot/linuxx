@@ -23,7 +23,7 @@ jobs:
             freetype-dev fontconfig-dev harfbuzz-dev fribidi-dev imlib2-dev libpng-dev zlib-dev \
             ncurses ncurses-dev musl-fts-dev ffmpeg-dev libass-dev alsa-lib-dev lcms2-dev \
             fontconfig font-misc-misc font-cursor-misc font-alias mkfontscale alsa-utils \
-            cryptsetup e2fsprogs
+            cryptsetup e2fsprogs bash
 
       - name: Kaynak zip
         env:
