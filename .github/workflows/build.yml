@@ -1,0 +1,184 @@
+name: minimal-linux
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: alpine:3.22
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: sh -e {0}
+    steps:
+      - name: Araclar ve kutuphaneler
+        run: |
+          apk add --no-cache build-base linux-headers bison flex bc perl elfutils-dev openssl-dev \
+            findutils diffutils coreutils xz bzip2 unzip cpio git github-cli qemu-system-x86_64 \
+            autoconf automake libtool pkgconf meson ninja python3 py3-jinja2 util-macros xorgproto xtrans gettext-dev \
+            libx11-dev libxext-dev libxrender-dev libxft-dev libxau-dev libxdmcp-dev libfontenc-dev \
+            libxmu-dev libxrandr-dev libxpresent-dev libxscrnsaver-dev libxinerama-dev libxtst-dev \
+            freetype-dev fontconfig-dev harfbuzz-dev fribidi-dev imlib2-dev libpng-dev zlib-dev \
+            ncurses ncurses-dev musl-fts-dev ffmpeg-dev libass-dev alsa-lib-dev lcms2-dev \
+            fontconfig font-misc-misc font-cursor-misc font-alias mkfontscale alsa-utils \
+            cryptsetup e2fsprogs
+
+      - name: Kaynak zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download kaynak -p Linux-minimal.zip -R "$GITHUB_REPOSITORY"
+          unzip -q Linux-minimal.zip
+          cd Linux
+          for f in *.zip; do case $f in syslinux*) ;; *) unzip -qo "$f" ;; esac; done
+          tar xf linux-6.18.71.tar.xz
+          tar xf busybox-1.38.0.tar.bz2
+          tar xf dejavu-fonts-ttf-2.37.tar.bz2
+
+      - name: BusyBox
+        run: |
+          cd Linux/busybox-1.38.0
+          make defconfig
+          sed -i 's/.*CONFIG_STATIC[ =].*/CONFIG_STATIC=y/; s/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
+          yes "" | make oldconfig
+          make -j"$(nproc)"
+          make CONFIG_PREFIX="$GITHUB_WORKSPACE/rootfs" install
+
+      - name: TinyX
+        run: |
+          wget https://www.x.org/releases/individual/lib/libXfont-1.5.4.tar.bz2
+          tar xf libXfont-1.5.4.tar.bz2
+          cd libXfont-1.5.4
+          ./configure --prefix=/usr --disable-devel-docs
+          make -j"$(nproc)" && make install
+          cd ../Linux/tinyx-master
+          autoreconf -fi
+          ./configure --prefix=/usr --disable-xvesa --disable-xdmcp --disable-xdm-auth-1 \
+            --with-fontdir=/usr/share/fonts --with-default-font-path=/usr/share/fonts/misc \
+            CFLAGS="-Os -fcommon -std=gnu11 -fpermissive"
+          make -j"$(nproc)"
+          make DESTDIR="$GITHUB_WORKSPACE/rootfs" install
+
+      - name: JWM, st, nnn
+        run: |
+          R="$GITHUB_WORKSPACE/rootfs"
+          cd Linux/jwm-master
+          # ceviri (gettext) kismini tamamen cikar
+          sed -i '/^AM_ICONV/d; /^AM_GNU_GETTEXT/d; s#po/Makefile\.in##g' configure.ac
+          aclocal
+          automake -ac || true
+          autoreconf -fi
+          touch config.rpath
+          ./configure --prefix=/usr --sysconfdir=/etc --disable-nls
+          make -j"$(nproc)" && make DESTDIR="$R" install
+          cd ../st-terminal-main
+          make X11INC=/usr/include X11LIB=/usr/lib
+          install -Dm755 st "$R/usr/bin/st"
+          mkdir -p "$R/etc/terminfo"
+          tic -sx -o "$R/etc/terminfo" st.info
+          cd ../nnn-master
+          LDLIBS=-lfts make O_NORL=1
+          install -Dm755 nnn "$R/usr/bin/nnn"
+
+      - name: mpv
+        run: |
+          git clone --depth 1 --recursive https://code.videolan.org/videolan/libplacebo.git
+          cd libplacebo
+          meson setup b --prefix=/usr -Dvulkan=disabled -Dopengl=disabled -Ddemos=false
+          ninja -C b install
+          cd ../Linux/mpv-0.42.0
+          meson setup b --prefix=/usr -Dx11=enabled -Dalsa=enabled -Dgl=disabled \
+            -Dvulkan=disabled -Dlua=disabled -Djavascript=disabled
+          ninja -C b
+          install -Dm755 b/mpv "$GITHUB_WORKSPACE/rootfs/usr/bin/mpv"
+
+      - name: Dosya sistemi
+        run: |
+          R="$GITHUB_WORKSPACE/rootfs"
+          mkdir -p "$R/dev" "$R/proc" "$R/sys" "$R/tmp" "$R/root" "$R/mnt" "$R/run/cryptsetup" \
+            "$R/usr/share/fonts/dejavu" "$R/etc"
+          for p in /sbin/cryptsetup /sbin/mkfs.ext4 /usr/bin/amixer; do
+            [ -x "$p" ] || p=$(command -v "$(basename $p)")
+            cp --parents -L "$p" "$R"
+          done
+          cp -r /usr/share/fonts/misc "$R/usr/share/fonts/"
+          mkfontdir "$R/usr/share/fonts/misc"
+          cp Linux/dejavu-fonts-ttf-2.37/ttf/DejaVuSans*.ttf "$R/usr/share/fonts/dejavu/"
+          cp -rL /etc/fonts "$R/etc/"
+          cp -rL /usr/share/fontconfig /usr/share/alsa "$R/usr/share/"
+          find "$R" -type f -perm -u+x | while read -r f; do
+            ldd "$f" 2>/dev/null | grep -o '/[^ :]*\.so[^ ]*' || true
+          done | sort -u | while read -r l; do
+            case "$l" in "$R"*) ;; *) cp --parents -L "$l" "$R" ;; esac
+          done
+          echo 'root:x:0:0:root:/root:/bin/sh' > "$R/etc/passwd"
+          echo 'root:x:0:' > "$R/etc/group"
+          cat > "$R/etc/system.jwmrc" <<'X'
+          <?xml version="1.0"?>
+          <JWM>
+            <RootMenu onroot="123">
+              <Program label="Terminal">st</Program>
+              <Program label="Dosyalar">st -e nnn</Program>
+              <Program label="Kapat">poweroff -f</Program>
+            </RootMenu>
+            <Tray y="-1" height="28"><TrayButton label="Menu">root:1</TrayButton><TaskList/><Clock/></Tray>
+          </JWM>
+          X
+          cat > "$R/etc/masaustu" <<'X'
+          #!/bin/sh
+          export DISPLAY=:0 HOME=/root TERMINFO=/etc/terminfo
+          Xfbdev :0 -nolisten tcp -mouse /dev/input/mice,5 &
+          sleep 2
+          jwm
+          kill %1
+          X
+          cat > "$R/init" <<'X'
+          #!/bin/sh
+          export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+          mount -t devtmpfs dev /dev
+          mkdir -p /dev/pts
+          mount -t devpts pts /dev/pts
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          if grep -q testmod /proc/cmdline; then
+            st -v; nnn -V && mpv --version && cryptsetup --version && jwm -v && echo TEST-OK
+            poweroff -f
+          fi
+          setsid cttyhack /etc/masaustu
+          exec setsid cttyhack sh
+          X
+          chmod +x "$R/init" "$R/etc/masaustu"
+          mknod -m 600 "$R/dev/console" c 5 1
+
+      - name: Cekirdek (ag yok)
+        run: |
+          cd Linux/linux-6.18.71
+          make defconfig
+          # NET ve UNIX yalnizca X'in yerel soketi icin acik
+          scripts/config -e NET -e UNIX -d INET -d NETDEVICES -d WIRELESS -d WLAN -d BT \
+            -d PACKET -d NFC -d SWAP -d MODULES -d DRM \
+            -e BLK_DEV_INITRD --set-str INITRAMFS_SOURCE "$GITHUB_WORKSPACE/rootfs" \
+            -e DEVTMPFS -e EFI -e EFI_STUB -e VFAT_FS -e EXT4_FS \
+            -e FB -e FB_EFI -e FB_VESA -e FRAMEBUFFER_CONSOLE -e INPUT_MOUSEDEV \
+            -e SOUND -e SND -e SND_HDA_INTEL -e SND_USB_AUDIO \
+            -e MD -e BLK_DEV_DM -e DM_CRYPT -e CRYPTO_XTS -e CRYPTO_USER_API_SKCIPHER -e CRYPTO_USER_API_HASH
+          make olddefconfig
+          if grep -E '^CONFIG_(INET|NETDEVICES|SWAP)=y' .config; then exit 1; fi
+          make -j"$(nproc)" bzImage
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp arch/x86/boot/bzImage "$GITHUB_WORKSPACE/out/BOOTX64.EFI"
+
+      - name: QEMU testi
+        run: |
+          timeout 300 qemu-system-x86_64 -m 2048 -nographic -no-reboot -nic none \
+            -kernel out/BOOTX64.EFI -append "console=ttyS0 panic=-1 testmod" \
+            < /dev/null > boot.log 2>&1 || true
+          cat boot.log
+          grep -q TEST-OK boot.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minimal-linux
+          path: out/BOOTX64.EFI
